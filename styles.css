@@ -527,7 +527,8 @@ td.vignette img { width: 44px; height: 44px; object-fit: cover; border-radius: 9
 .pub-titre { font-size: clamp(34px, 7vw, 72px); font-weight: 800; letter-spacing: .04em; text-shadow: 0 2px 18px rgba(0,0,0,.5); }
 .pub-slogan { font-size: clamp(16px, 2.4vw, 24px); opacity: .92; margin-top: 6px; text-shadow: 0 1px 10px rgba(0,0,0,.5); }
 .pub-compteur { position: absolute; top: 16px; right: 16px; background: rgba(0,0,0,.45); color: #fff; padding: 6px 12px; border-radius: 99px; font-size: 14px; font-variant-numeric: tabular-nums; }
-.pub-passer { position: absolute; top: 16px; left: 16px; background: rgba(0,0,0,.45); color: #fff; border: 1px solid rgba(255,255,255,.35); padding: 6px 14px; border-radius: 99px; cursor: pointer; }
+.pub-passer { position: absolute; bottom: 14px; right: 12px; background: transparent; color: rgba(255,255,255,.4); border: 0; padding: 4px 8px; font-size: 11px; cursor: pointer; z-index: 2; }
+.pub-passer:hover, .pub-passer:focus-visible { color: #fff; }
 .pub-barre { position: absolute; left: 0; right: 0; bottom: 0; height: 5px; background: rgba(255,255,255,.18); }
 .pub-barre span { display: block; height: 100%; width: 0; background: #e8b04b; }
 .pub.pub-sortie { opacity: 0; transition: opacity .4s ease; }
