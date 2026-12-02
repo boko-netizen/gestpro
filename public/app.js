@@ -1,68 +1,92 @@
-/* GestPro – interface (Supabase + Cloudflare Pages)
- * Toutes les règles de sécurité sont appliquées par la base (RLS) et par
- * la fonction Edge « admin-users » : l'interface ne fait que masquer les
- * boutons inutiles selon le rôle. */
+/* GestPro – espace de gestion de la cave (Supabase + Cloudflare Pages)
+ * Toutes les règles de sécurité sont appliquées par la base (RLS, fonctions
+ * contrôlées côté serveur) et par la fonction Edge « admin-users » :
+ * l'interface ne fait que masquer ce qui ne concerne pas le rôle.
+ * Ce fichier : noyau (connexion, menu, recherche, notifications, écrans
+ * génériques). Les modules gestion-caisse.js, gestion-stock.js et
+ * gestion-stats.js ajoutent leurs écrans dans GP.vues. */
 (() => {
   'use strict';
 
   const CFG = window.GESTPRO_CONFIG || {};
+  const GP = (window.GP = window.GP || {});
+  GP.vues = GP.vues || {};
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const nf = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 0 });
-  const fcfa = (n) => nf.format(Number(n) || 0) + ' FCFA';
+  const nf2 = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 2 });
+  const fcfa = (n) => nf.format(Math.round(Number(n) || 0)) + ' FCFA';
   const dateFr = (d) => (d ? new Date(d.length === 10 ? d + 'T00:00:00' : d).toLocaleDateString('fr-FR') : '');
   const dateHeureFr = (d) => (d ? new Date(d).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—');
-  const aujourdhui = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const isoLocal = (dt) => new Date(dt.getTime() - dt.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const aujourdhui = () => isoLocal(new Date());
+  const normaliser = (t) => String(t ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const icone = (nom, cls = '') => `<svg class="${cls}" aria-hidden="true"><use href="#i-${nom}"/></svg>`;
+  const attendre = (fn, ms = 200) => { let m = 0; return (...a) => { clearTimeout(m); m = setTimeout(() => fn(...a), ms); }; };
+  const reduit = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  const ROLES = { admin: 'Administrateur', gestionnaire: 'Gestionnaire', lecteur: 'Lecteur' };
-  const PAIEMENTS = ['Espèces', 'Mobile Money', 'Virement', 'Chèque', 'Carte bancaire', 'Crédit'];
+  const ROLES = { admin: 'Administrateur', gestionnaire: 'Gestionnaire', caissier: 'Caissier', lecteur: 'Lecteur' };
+  const PAIEMENTS = ['Espèces', 'Mobile Money', 'Carte bancaire', 'Virement', 'Chèque', 'Crédit'];
+  const CATEGORIES_PRODUITS = ['Champagnes', 'Vins', 'Spiritueux', 'Liqueurs', 'Bières', 'Sodas & jus', 'Eaux minérales', 'Énergie & sport', 'Épicerie fine', 'Confiseries', 'Snacks', 'Cadeaux'];
+  const EMBALLAGES = ['Bouteille', 'Canette', 'Brique', 'Pack', 'Carton', 'Casier', 'Fût', 'Coffret', 'Sachet', 'Autre'];
   const COULEURS_STATUT = {
-    'en attente': 'orange', 'reçue': 'vert', 'annulée': 'rouge',
-    'en préparation': 'orange', 'en cours': 'accent', 'livrée': 'vert',
+    'en attente': 'orange', 'reçue': 'vert', 'annulée': 'rouge', 'validée': 'vert',
+    'en préparation': 'orange', 'en cours': 'bleu', 'livrée': 'vert',
+    'Particulier': '', 'Professionnel': 'bleu', 'Revendeur': 'or',
   };
 
   /* ------------------------------------------------------------------
-   * Description des entités : tout l'écran CRUD est généré à partir d'ici
+   * Description des entités : l'écran liste + formulaire est généré ici
    * ------------------------------------------------------------------ */
   const ENTITES = {
     clients: {
-      titre: 'Clients', article: 'un client', ordre: [['nom', true]],
+      titre: 'Clients', article: 'un client', ordre: [['nom', true]], icone: 'clients', ajoutCaissier: true,
       champs: [
-        { k: 'nom', l: 'Nom / raison sociale', req: true, large: true },
+        { k: 'nom', l: 'Nom / raison sociale', req: true, large: true, principal: true },
+        { k: 'type_client', l: 'Type', type: 'select', opts: ['Particulier', 'Professionnel', 'Revendeur'], defaut: () => 'Particulier', badge: true },
         { k: 'telephone', l: 'Téléphone', type: 'tel' },
         { k: 'email', l: 'E-mail', type: 'email' },
         { k: 'adresse', l: 'Adresse', large: true },
         { k: 'notes', l: 'Notes', type: 'textarea', liste: false },
       ],
+      actionsLigne: (r) => [{ cle: 'historique', icone: 'historique', titre: 'Achats et crédits du client', action: () => GP.historiqueClient?.(r) }],
     },
     ventes: {
-      titre: 'Ventes', article: 'une vente', ordre: [['date', false], ['id', false]],
+      titre: 'Ventes (détail)', article: 'une vente', ordre: [['date', false], ['id', false]], icone: 'ventes',
       champs: [
         { k: 'date', l: 'Date', type: 'date', req: true, defaut: aujourdhui },
+        { k: 'ticket_id', l: 'Ticket', form: false, calc: (r) => (r.ticket_id ? `n°${r.ticket_id}` : 'saisie manuelle') },
         { k: 'client_id', l: 'Client', type: 'ref', ref: 'clients' },
-        { k: 'produit_id', l: 'Produit', type: 'ref', ref: 'produits', req: true, large: true, saisie: true,
+        { k: 'produit_id', l: 'Produit', type: 'ref', ref: 'produits', req: true, large: true, saisie: true, principal: true,
           aide: 'Tapez le nom du produit : les produits du stock vous sont proposés au fur et à mesure.' },
-        { k: 'quantite', l: 'Quantité', type: 'number', req: true, min: 1, num: true },
+        { k: 'quantite', l: 'Quantité (unités)', type: 'number', req: true, min: 1, num: true },
         { k: 'prix_unitaire', l: 'Prix unitaire', type: 'money', req: true },
-        { k: 'montant', l: 'Montant', type: 'money', form: false, total: true },
-        { k: 'mode_paiement', l: 'Paiement', type: 'select', opts: PAIEMENTS, defaut: () => 'Espèces' },
+        { k: 'net', l: 'Montant net', type: 'money', form: false, total: true, calc: (r) => (r.annulee ? 0 : Number(r.montant) - Number(r.remise || 0)) },
+        { k: 'mode_paiement', l: 'Paiement', type: 'select', opts: PAIEMENTS.filter((m) => m !== 'Crédit'), defaut: () => 'Espèces' },
+        { k: 'annulee', l: 'État', form: false, calc: (r) => (r.annulee ? 'annulée' : 'validée'), badge: true },
         { k: 'notes', l: 'Notes', type: 'textarea', liste: false },
       ],
       surChange: { produit_id: (form, p) => { if (p && !form.prix_unitaire.value) form.prix_unitaire.value = p.prix_vente; } },
-      aide: 'Le stock du produit baisse automatiquement. La vente est refusée si le stock est insuffisant.',
+      modifiable: (r) => !r.ticket_id && !r.annulee,
+      classeLigne: (r) => (r.annulee ? 'annulee' : ''),
+      aide: 'Chaque ligne vendue, y compris celles de la caisse (modifiables uniquement en annulant le ticket). La saisie manuelle reste possible : le stock baisse automatiquement et la vente est refusée si le stock est insuffisant.',
     },
     commandes: {
-      titre: 'Commandes', article: 'une commande', ordre: [['date', false], ['id', false]],
+      titre: 'Achats fournisseurs', article: 'un achat', ordre: [['date', false], ['id', false]], icone: 'achats',
       champs: [
         { k: 'date', l: 'Date', type: 'date', req: true, defaut: aujourdhui },
+        { k: 'reference_achat', l: 'N° de bon', liste: true },
         { k: 'fournisseur_id', l: 'Fournisseur', type: 'ref', ref: 'fournisseurs' },
-        { k: 'produit_id', l: 'Produit', type: 'ref', ref: 'produits', req: true, large: true, saisie: true, creerSiAbsent: true,
+        { k: 'produit_id', l: 'Produit', type: 'ref', ref: 'produits', req: true, large: true, saisie: true, creerSiAbsent: true, principal: true,
           aide: 'Tapez le nom du produit. S’il n’existe pas encore, il sera ajouté automatiquement au stock.' },
-        { k: 'quantite', l: 'Quantité', type: 'number', req: true, min: 1, num: true },
+        { k: 'quantite', l: 'Quantité (unités)', type: 'number', req: true, min: 1, num: true },
         { k: 'prix_unitaire', l: "Prix d'achat unitaire", type: 'money' },
         { k: 'montant', l: 'Montant', type: 'money', form: false, total: true },
-        { k: 'statut', l: 'Statut', type: 'select', opts: ['en attente', 'reçue', 'annulée'], defaut: () => 'en attente', badge: true },
+        { k: 'montant_paye', l: 'Montant payé', type: 'money', defaut: () => 0, total: true },
+        { k: 'reste', l: 'Reste à payer', type: 'money', form: false, total: true, calc: (r) => (r.statut === 'annulée' ? 0 : Math.max(0, Number(r.montant) - Number(r.montant_paye || 0))) },
+        { k: 'statut', l: 'Réception', type: 'select', opts: ['en attente', 'reçue', 'annulée'], defaut: () => 'en attente', badge: true },
+        { k: 'date_reception', l: 'Reçue le', type: 'date', form: false, liste: false },
         { k: 'notes', l: 'Notes', type: 'textarea', liste: false },
       ],
       surChange: {
@@ -72,24 +96,30 @@
           if (!form.fournisseur_id.value && p.fournisseur_id) form.fournisseur_id.value = p.fournisseur_id;
         },
       },
-      aide: 'Commandes passées aux fournisseurs. Au statut « reçue », la quantité est ajoutée au stock.',
+      actionsLigne: (r) => [
+        ...(r.statut === 'en attente' ? [{ cle: 'recevoir', icone: 'ok', titre: 'Marquer comme reçu (le stock augmente)', action: () => GP.receptionner?.(r) }] : []),
+        ...(r.statut !== 'annulée' && Number(r.montant) > Number(r.montant_paye || 0) ? [{ cle: 'payer', icone: 'credit', titre: 'Enregistrer un paiement au fournisseur', action: () => GP.payerAchat?.(r) }] : []),
+      ],
+      boutonsEntete: () => [{ id: 'btn-nouvel-achat', libelle: 'Achat de plusieurs produits', icone: 'achats', action: () => GP.nouvelAchat?.() }],
+      aide: 'Au statut « reçue », la quantité entre en stock une seule fois et le prix d’achat moyen du produit est recalculé (coût moyen pondéré). Une réception annulée retire la quantité du stock.',
     },
     depenses: {
-      titre: 'Dépenses', article: 'une dépense', ordre: [['date', false], ['id', false]],
+      titre: 'Dépenses', article: 'une dépense', ordre: [['date', false], ['id', false]], icone: 'depenses',
       champs: [
         { k: 'date', l: 'Date', type: 'date', req: true, defaut: aujourdhui },
-        { k: 'libelle', l: 'Libellé', req: true, large: true },
-        { k: 'categorie', l: 'Catégorie', type: 'liste', opts: ['Loyer', 'Salaires', 'Électricité', 'Eau', 'Transport', 'Carburant', 'Fournitures', 'Impôts et taxes', 'Entretien', 'Communication', 'Autre'] },
+        { k: 'libelle', l: 'Libellé', req: true, large: true, principal: true },
+        { k: 'categorie', l: 'Catégorie', type: 'liste', opts: ['Loyer', 'Salaires', 'Électricité', 'Eau', 'Transport', 'Carburant', 'Frais de livraison', 'Fournitures', 'Impôts et taxes', 'Entretien', 'Communication', 'Achats de marchandises', 'Autre'] },
         { k: 'montant', l: 'Montant', type: 'money', req: true, total: true },
-        { k: 'mode_paiement', l: 'Paiement', type: 'select', opts: PAIEMENTS, defaut: () => 'Espèces' },
-        { k: 'notes', l: 'Notes', type: 'textarea', liste: false },
+        { k: 'mode_paiement', l: 'Paiement', type: 'select', opts: PAIEMENTS.filter((m) => m !== 'Crédit'), defaut: () => 'Espèces' },
+        { k: 'notes', l: 'Notes / n° du justificatif', type: 'textarea', liste: false },
       ],
+      aide: 'Frais de fonctionnement de la cave. La catégorie « Achats de marchandises » n’est pas déduite du bénéfice (le coût des boissons vendues l’est déjà) : utilisez de préférence « Achats fournisseurs » pour les boissons.',
     },
     livraisons: {
-      titre: 'Livraisons', article: 'une livraison', ordre: [['date', false], ['id', false]],
+      titre: 'Livraisons', article: 'une livraison', ordre: [['date', false], ['id', false]], icone: 'livraisons',
       champs: [
         { k: 'date', l: 'Date', type: 'date', req: true, defaut: aujourdhui },
-        { k: 'client_id', l: 'Client', type: 'ref', ref: 'clients' },
+        { k: 'client_id', l: 'Client', type: 'ref', ref: 'clients', principal: true },
         { k: 'vente_id', l: 'Vente liée', type: 'ref', ref: 'ventes', sansJointure: true },
         { k: 'adresse', l: 'Adresse de livraison', large: true },
         { k: 'livreur', l: 'Livreur' },
@@ -100,27 +130,51 @@
       surChange: { client_id: (form, c) => { if (c && !form.adresse.value && c.adresse) form.adresse.value = c.adresse; } },
     },
     produits: {
-      titre: 'Stock', article: 'un produit', ordre: [['designation', true]],
+      titre: 'Produits et stock', article: 'un produit', ordre: [['designation', true]], icone: 'produits', parPage: 50,
       champs: [
         { k: 'photo_url', l: 'Photo', type: 'photo' },
-        { k: 'reference', l: 'Référence' },
-        { k: 'designation', l: 'Désignation', req: true },
-        { k: 'categorie', l: 'Catégorie', type: 'liste', opts: ['Champagnes', 'Vins', 'Spiritueux', 'Liqueurs', 'Bières', 'Sodas & jus', 'Énergie & sport', 'Épicerie fine', 'Confiseries', 'Snacks', 'Cadeaux'] },
-        { k: 'quantite', l: 'Quantité en stock', type: 'number', min: 0, defaut: () => 0, num: true },
-        { k: 'prix_achat', l: "Prix d'achat", type: 'money', defaut: () => 0 },
-        { k: 'prix_vente', l: 'Prix de vente', type: 'money', defaut: () => 0 },
+        { k: 'designation', l: 'Nom de la boisson', req: true, large: true, principal: true,
+          calcHTML: (r) => `<span class="produit-cellule"><strong>${esc(r.designation)}</strong><small>${esc([r.marque, r.contenance, r.emballage].filter(Boolean).join(' · ') || r.reference || '')}</small></span>` },
+        { k: 'marque', l: 'Marque', liste: false },
+        { k: 'categorie', l: 'Catégorie', type: 'liste', opts: CATEGORIES_PRODUITS },
+        { k: 'contenance', l: 'Contenance', type: 'liste', opts: ['25 cl', '33 cl', '50 cl', '65 cl', '70 cl', '75 cl', '1 L', '1,5 L', '2 L', '5 L'], liste: false },
+        { k: 'emballage', l: 'Emballage', type: 'select', opts: EMBALLAGES, vide: '— Non précisé —', liste: false },
+        { k: 'reference', l: 'Référence interne', liste: false },
+        { k: 'code_barres', l: 'Code-barres', liste: false, aide: 'Scannez ou tapez le code : il permet de retrouver le produit instantanément à la caisse.' },
+        { k: 'quantite', l: 'Stock', type: 'number', min: 0, defaut: () => 0, num: true, creationSeulement: true,
+          aideCreation: 'Stock de départ. Ensuite, le stock change par les ventes, les réceptions et « Ajuster le stock ».',
+          calcHTML: (r) => `<span class="badge ${r.quantite <= 0 ? 'rouge' : r.quantite <= r.seuil_alerte ? 'orange' : 'vert'}">${nf.format(r.quantite)}</span>` },
         { k: 'seuil_alerte', l: "Seuil d'alerte", type: 'number', min: 0, defaut: () => 5, num: true },
-        { k: 'fournisseur_id', l: 'Fournisseur', type: 'ref', ref: 'fournisseurs' },
-        { k: 'visible_site', l: 'Sur le site', type: 'bool', defaut: () => false },
+        { k: 'prix_achat', l: "Prix d'achat (moyen)", type: 'money', defaut: () => 0 },
+        { k: 'prix_vente', l: 'Prix de vente (unité)', type: 'money', defaut: () => 0 },
+        { k: 'fournisseur_id', l: 'Fournisseur', type: 'ref', ref: 'fournisseurs', liste: false },
+        { k: 'date_peremption', l: 'Date de péremption', type: 'date', liste: false },
+        { k: 'actif', l: 'Statut', type: 'bool', defaut: () => true, oui: 'Actif : vendu en caisse', non: 'Archivé : plus vendu', badgeOui: 'Actif', badgeNon: 'Archivé' },
+        { k: 'visible_site', l: 'Sur le site', type: 'bool', defaut: () => false, oui: 'Oui : affiché dans la boutique en ligne', non: 'Non : pas affiché sur le site', badgeOui: 'En ligne', badgeNon: 'Non' },
         { k: 'description', l: 'Description pour le site', type: 'textarea', liste: false, max: 1000 },
       ],
-      classeLigne: (r) => (r.quantite <= r.seuil_alerte ? 'alerte' : ''),
-      aide: 'Les lignes en rouge ont atteint le seuil d’alerte. « Sur le site » : le produit apparaît dans la boutique en ligne (nom, photo, prix de vente et « disponible » ou « rupture » ; jamais le prix d’achat ni la quantité exacte).',
+      classeLigne: (r) => (r.quantite <= 0 ? 'alerte' : r.quantite <= r.seuil_alerte ? 'attention' : ''),
+      filtres: [
+        { k: 'categorie', l: 'Catégorie', options: (rows) => [...new Set(rows.map((r) => r.categorie).filter(Boolean))].sort(), test: (r, v) => r.categorie === v },
+        { k: 'etat', l: 'État du stock', options: () => ['Stock faible', 'Rupture', 'Péremption sous 30 jours', 'Archivés', 'Sur le site'],
+          test: (r, v) => ({
+            'Stock faible': r.quantite > 0 && r.quantite <= r.seuil_alerte, 'Rupture': r.quantite <= 0,
+            'Péremption sous 30 jours': r.date_peremption && r.date_peremption <= isoLocal(new Date(Date.now() + 30 * 864e5)),
+            'Archivés': !r.actif, 'Sur le site': r.visible_site,
+          }[v]) },
+      ],
+      tris: [['designation', 'Nom'], ['prix_vente', 'Prix croissant'], ['-prix_vente', 'Prix décroissant'], ['quantite', 'Stock le plus bas'], ['-created_at', 'Ajoutés récemment']],
+      actionsLigne: (r) => [
+        { cle: 'stock', icone: 'mouvements', titre: 'Ajuster le stock (entrée, perte, casse, inventaire…)', action: () => GP.ajusterStock?.(r) },
+        { cle: 'packs', icone: 'boite', titre: 'Conditionnements (pack, carton, casier)', action: () => GP.conditionnements?.(r) },
+        { cle: 'hist', icone: 'historique', titre: 'Historique des mouvements', action: () => GP.historiqueProduit?.(r), lecture: true },
+      ],
+      aide: 'Lignes orange : stock faible ; lignes rouges : rupture. Le stock est compté à l’unité (bouteille, canette…). Les packs et cartons se définissent avec le bouton « Conditionnements » et retirent le bon nombre d’unités à la vente.',
     },
     fournisseurs: {
-      titre: 'Fournisseurs', article: 'un fournisseur', ordre: [['nom', true]],
+      titre: 'Fournisseurs', article: 'un fournisseur', ordre: [['nom', true]], icone: 'fournisseurs',
       champs: [
-        { k: 'nom', l: 'Nom / raison sociale', req: true, large: true },
+        { k: 'nom', l: 'Nom / raison sociale', req: true, large: true, principal: true },
         { k: 'contact', l: 'Personne à contacter' },
         { k: 'telephone', l: 'Téléphone', type: 'tel' },
         { k: 'email', l: 'E-mail', type: 'email' },
@@ -132,78 +186,131 @@
 
   // Comment afficher une ligne référencée dans les listes déroulantes
   const LIBELLES_REF = {
-    clients: { cols: 'id, nom, adresse', libelle: (r) => r.nom, ordre: 'nom' },
+    clients: { cols: 'id, nom, adresse, telephone', libelle: (r) => r.nom, ordre: 'nom' },
     fournisseurs: { cols: 'id, nom', libelle: (r) => r.nom, ordre: 'nom' },
     produits: {
-      cols: 'id, designation, reference, quantite, prix_achat, prix_vente, fournisseur_id', ordre: 'designation',
+      cols: 'id, designation, reference, quantite, prix_achat, prix_vente, fournisseur_id, actif', ordre: 'designation',
       libelle: (r) => `${r.designation}${r.reference ? ' (' + r.reference + ')' : ''} — stock : ${r.quantite}`,
     },
     ventes: { cols: 'id, date, montant', libelle: (r) => `Vente n°${r.id} du ${dateFr(r.date)} — ${fcfa(r.montant)}`, ordre: 'id', desc: true },
   };
-  // Nom affiché dans les tableaux pour les colonnes de référence
   const COLONNE_REF = { clients: 'nom', fournisseurs: 'nom', produits: 'designation' };
+
+  /* ------------------------------------------------------------------
+   * Menu (par rôle). Les droits réels sont vérifiés par la base.
+   * ------------------------------------------------------------------ */
+  const TOUS = ['admin', 'gestionnaire', 'lecteur', 'caissier'];
+  const BUREAU = ['admin', 'gestionnaire', 'lecteur'];
+  const MENU = [
+    ['Pilotage', [
+      ['tableau', 'Tableau de bord', 'tableau', ['admin']],
+      ['rapports', 'Rapports', 'rapports', BUREAU],
+      ['journal', 'Journal des opérations', 'journal', BUREAU],
+    ]],
+    ['Vente', [
+      ['caisse', 'Caisse', 'caisse', ['admin', 'gestionnaire', 'caissier']],
+      ['tickets', 'Tickets de caisse', 'ticket', TOUS],
+      ['credits', 'Crédits clients', 'credit', TOUS],
+      ['commandes_clients', 'Commandes du site', 'web', TOUS],
+      ['clients', 'Clients', 'clients', TOUS],
+      ['livraisons', 'Livraisons', 'livraisons', BUREAU],
+      ['ventes', 'Ventes (détail)', 'ventes', BUREAU],
+    ]],
+    ['Stock et achats', [
+      ['produits', 'Produits et stock', 'produits', BUREAU],
+      ['mouvements', 'Mouvements de stock', 'mouvements', BUREAU],
+      ['commandes', 'Achats fournisseurs', 'achats', BUREAU],
+      ['fournisseurs', 'Fournisseurs', 'fournisseurs', BUREAU],
+    ]],
+    ['Finances', [
+      ['depenses', 'Dépenses', 'depenses', BUREAU],
+    ]],
+    ['Administration', [
+      ['utilisateurs', 'Utilisateurs', 'utilisateurs', ['admin']],
+    ]],
+  ];
+  const vuesAutorisees = () => MENU.flatMap(([, items]) => items.filter((i) => i[3].includes(moi?.role)).map((i) => i[0]));
+  const titreVue = (v) => MENU.flatMap(([, i]) => i).find((i) => i[0] === v)?.[1] || ENTITES[v]?.titre || '';
 
   /* ------------------------------------------------------------------
    * État
    * ------------------------------------------------------------------ */
   let sb = null;
   let moi = null;            // { id, identifiant, nom, role }
-  let vueActive = 'tableau';
+  let vueActive = null;
   let lignes = [];           // lignes de la vue active
   let minuteur = null;
+  const etatListe = { page: 1, filtres: {}, tri: null };
 
-  const peutEcrire = () => moi && (moi.role === 'admin' || moi.role === 'gestionnaire');
+  const peutEcrire = () => !!moi && (moi.role === 'admin' || moi.role === 'gestionnaire');
+  const peutVendre = () => !!moi && ['admin', 'gestionnaire', 'caissier'].includes(moi.role);
+  const estAdmin = () => moi?.role === 'admin';
+  const estCaissier = () => moi?.role === 'caissier';
 
   /* ------------------------------------------------------------------
    * Utilitaires d'interface
    * ------------------------------------------------------------------ */
-  function toast(msg, erreur = false) {
+  function toast(msg, type = false) {
     const t = $('#toast');
-    t.textContent = msg;
+    const erreur = type === true || type === 'erreur';
+    t.innerHTML = `${icone(erreur ? 'alerte' : type === 'ok' ? 'ok' : 'cloche')}<span>${esc(msg)}</span>`;
     t.classList.toggle('erreur-toast', erreur);
+    t.classList.toggle('ok-toast', type === 'ok');
+    t.setAttribute('role', erreur ? 'alert' : 'status');
     t.classList.add('visible');
     clearTimeout(t._m);
-    t._m = setTimeout(() => t.classList.remove('visible'), erreur ? 5000 : 2500);
+    t._m = setTimeout(() => t.classList.remove('visible'), erreur ? 6000 : 2800);
   }
 
   function messageErreur(e) {
     if (!e) return 'Erreur inconnue';
     const m = e.message || String(e);
-    if (e.code === '42501' || /row-level security|permission denied/i.test(m)) return "Vous n'avez pas les droits pour cette action.";
+    if (e.code === '42501' || /row-level security|permission denied/i.test(m)) return /Seuls|réservé|droits/i.test(m) && !/row-level|permission denied/i.test(m) ? m : "Vous n'avez pas les droits pour cette action.";
     if (e.code === '23503') return 'Impossible : cet élément est utilisé ailleurs (vente, commande…).';
-    if (e.code === '23505') return 'Cette valeur existe déjà (référence ou identifiant en double).';
+    if (e.code === '23505') return 'Cette valeur existe déjà (référence, code-barres ou identifiant en double).';
     if (e.code === '23514') return 'Valeur refusée : vérifiez les quantités et montants (pas de négatif).';
-    if (/Failed to fetch|NetworkError/i.test(m)) return 'Connexion impossible. Vérifiez votre réseau.';
+    if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'Connexion impossible. Vérifiez votre réseau, puis réessayez.';
     if (/Invalid login credentials/i.test(m)) return 'Identifiant ou mot de passe incorrect.';
+    if (/function .* does not exist|Could not find the function/i.test(m)) return 'Mise à jour de la base incomplète : exécutez le dernier script SQL dans Supabase.';
+    if (/column .* does not exist/i.test(m)) return 'Mise à jour de la base incomplète : exécutez le dernier script SQL dans Supabase.';
     return m;
   }
 
   // Dialogue générique. onOk(form) peut lever une erreur : elle s'affiche dans le dialogue.
-  function ouvrirDialogue({ titre, corps, ok = 'Enregistrer', onOk, sansAnnuler = false, apres }) {
+  function ouvrirDialogue({ titre, corps, ok = 'Enregistrer', onOk, sansAnnuler = false, apres, large = false, simple = false, annuler = 'Annuler', sansOk = false, boutons = '' }) {
     const dlg = $('#dialogue');
     const form = $('#form-dialogue');
+    dlg.classList.toggle('large', large);
     $('#dialogue-titre').textContent = titre;
     $('#dialogue-corps').innerHTML = corps;
+    $('#dialogue-corps').classList.toggle('simple', simple);
     $('#dialogue-erreur').textContent = '';
     $('#dialogue-ok').textContent = ok;
+    $('#dialogue-ok').hidden = sansOk;
     $('#dialogue-annuler').hidden = sansAnnuler;
+    $('#dialogue-annuler').textContent = annuler;
+    $$('.pied .supp', form).forEach((b) => b.remove());
+    if (boutons) $('#dialogue-annuler').insertAdjacentHTML('beforebegin', boutons);
     form.onsubmit = async (ev) => {
       ev.preventDefault();
       const btn = $('#dialogue-ok');
-      btn.disabled = true;
+      if (btn.disabled) return;
+      btn.disabled = true; btn.classList.add('occupe');
       try {
-        if (onOk) await onOk(form);
-        dlg.close();
+        // onOk peut renvoyer false pour garder le dialogue ouvert (ex. : « Imprimer »)
+        const r = onOk ? await onOk(form) : undefined;
+        if (r !== false) dlg.close();
       } catch (e) {
         $('#dialogue-erreur').textContent = messageErreur(e);
       } finally {
-        btn.disabled = false;
+        btn.disabled = false; btn.classList.remove('occupe');
       }
     };
     $('#dialogue-annuler').onclick = () => dlg.close();
+    if (dlg.open) dlg.close();
     dlg.showModal();
     if (apres) apres(form);
-    const premier = $('input:not([readonly]), select, textarea', form);
+    const premier = $('[data-focus]', form) || $('input:not([readonly]):not([type=hidden]):not([type=file]), select, textarea', form);
     if (premier) premier.focus();
   }
 
@@ -219,12 +326,48 @@
         $('#btn-copier').onclick = async () => {
           try {
             await navigator.clipboard.writeText(`Identifiant : ${identifiant}\nMot de passe : ${motDePasse}`);
-            toast('Copié');
+            toast('Copié', 'ok');
           } catch { toast('Copie impossible : sélectionnez le texte à la main', true); }
         };
       },
     });
   }
+
+  // Squelette affiché pendant le chargement
+  const chargement = (n = 6, kpis = false) => `${kpis ? `<div class="chargement-kpis">${'<div class="squelette"></div>'.repeat(4)}</div>` : ''}<div class="chargement" aria-label="Chargement">${'<div class="squelette"></div>'.repeat(n)}</div>`;
+
+  // Impression d'un contenu (ticket, rapport) sans le reste de la page
+  function imprimer(html) {
+    const z = $('#impression');
+    z.innerHTML = html;
+    document.body.classList.add('imprime');
+    const fin = () => { document.body.classList.remove('imprime'); z.innerHTML = ''; removeEventListener('afterprint', fin); };
+    addEventListener('afterprint', fin);
+    setTimeout(() => { window.print(); setTimeout(fin, 1000); }, 50);
+  }
+
+  // Export CSV (séparateur « ; », lisible directement par Excel)
+  function telechargerCSV(nom, entetes, rangees) {
+    const cellule = (v) => { const s = String(v ?? ''); return /[";\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const csv = [entetes.map(cellule).join(';'), ...rangees.map((r) => r.map(cellule).join(';'))].join('\r\n');
+    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${nom}-${aujourdhui()}.csv`;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  const badge = (texte, couleur = '') => `<span class="badge ${couleur}">${esc(texte)}</span>`;
+  const lienWhatsApp = (tel, texte) => {
+    let n = String(tel || '').replace(/\D/g, '');
+    if (n.length === 10 && n.startsWith('0')) n = '225' + n;   // numéro ivoirien local
+    return `https://wa.me/${n}?text=${encodeURIComponent(texte)}`;
+  };
+
+  // Noms des membres de l'équipe (« vendu par … »)
+  let equipeP = null;
+  const equipe = () => (equipeP ??= sb.rpc('noms_equipe').then(({ data }) => Object.fromEntries((data || []).map((u) => [u.id, u.nom]))).catch(() => ({})));
 
   /* ------------------------------------------------------------------
    * Connexion
@@ -259,128 +402,103 @@
 
   function montrerConnexion(erreur = '') {
     moi = null;
+    equipeP = null;
     clearInterval(minuteur);
     $('#ecran-app').hidden = true;
     $('#ecran-connexion').hidden = false;
     $('#erreur-connexion').textContent = erreur;
   }
 
+  const vueAccueil = () => ({ admin: 'tableau', gestionnaire: 'caisse', caissier: 'caisse', lecteur: 'rapports' }[moi.role] || 'produits');
+
   function montrerApp() {
     $('#ecran-connexion').hidden = true;
     $('#ecran-app').hidden = false;
-    $('#profil-nom').textContent = moi.nom || moi.identifiant;
-    $('#profil-role').textContent = `${ROLES[moi.role]} · ${moi.identifiant}`;
+    const nom = moi.nom || moi.identifiant;
+    $('#profil-nom').textContent = nom;
+    $('#profil-role').textContent = ROLES[moi.role] || moi.role;
+    $('#menu-profil-nom').textContent = `${nom} · ${ROLES[moi.role] || moi.role}`;
+    $('#avatar').textContent = nom.split(/\s+/).map((m) => m[0]).join('').slice(0, 2).toUpperCase();
     construireMenu();
-    afficher(vueAccueil());
+    const demande = decodeURIComponent(location.hash.slice(1));
+    afficher(vuesAutorisees().includes(demande) ? demande : vueAccueil());
+    chargerNotifications();
     clearInterval(minuteur);
     // Rafraîchissement régulier pour voir le travail des collègues
     minuteur = setInterval(() => {
-      if (!document.hidden && !$('#dialogue').open && vueActive !== 'utilisateurs') afficher(vueActive, true);
-    }, 30000);
+      if (document.hidden) return;
+      chargerNotifications();
+      if (!$('#dialogue').open && !['utilisateurs', 'caisse', 'rapports'].includes(vueActive)) afficher(vueActive, true);
+    }, 45000);
   }
 
   /* ------------------------------------------------------------------
    * Navigation
    * ------------------------------------------------------------------ */
   function construireMenu() {
-    const items = Object.entries(ENTITES).map(([k, e]) => [k, e.titre]);
-    // Commandes reçues depuis la boutique en ligne, juste après les ventes
-    items.splice(items.findIndex(([k]) => k === 'ventes') + 1, 0, ['commandes_clients', 'Commandes du site']);
-    // Le tableau de bord est réservé à l'administrateur
-    if (moi.role === 'admin') items.unshift(['tableau', 'Tableau de bord']);
-    let html = items.map(([k, l]) => `<button data-vue="${k}">${esc(l)}</button>`).join('');
-    if (moi.role === 'admin') html += '<div class="sep"></div><button data-vue="utilisateurs">Utilisateurs</button>';
+    let html = '';
+    for (const [groupe, items] of MENU) {
+      const visibles = items.filter((i) => i[3].includes(moi.role));
+      if (!visibles.length) continue;
+      html += `<div class="menu-groupe">${esc(groupe)}</div>`;
+      html += visibles.map(([k, l, ic]) => `<button type="button" data-vue="${k}">${icone(ic)}<span class="lib-menu">${esc(estCaissier() && k === 'tickets' ? 'Mes tickets' : l)}</span></button>`).join('');
+    }
     $('#menu').innerHTML = html;
-    $$('#menu button').forEach((b) => (b.onclick = () => { $('.barre').classList.remove('ouverte'); afficher(b.dataset.vue); }));
-    majPastilleCommandes();
+    $$('#menu button').forEach((b) => (b.onclick = () => { fermerMenu(); afficher(b.dataset.vue); }));
   }
+  function ouvrirMenu() { $('#barre').classList.add('ouverte'); $('#voile-menu').hidden = false; $('#btn-menu').setAttribute('aria-expanded', 'true'); $('#menu button')?.focus(); }
+  function fermerMenu() { $('#barre').classList.remove('ouverte'); $('#voile-menu').hidden = true; $('#btn-menu').setAttribute('aria-expanded', 'false'); }
 
-  // Pastille avec le nombre de nouvelles commandes du site
-  let dernierNbNouvelles = null;
-  async function majPastilleCommandes() {
-    const { count, error } = await sb.from('commandes_clients').select('id', { count: 'exact', head: true }).eq('statut', 'nouvelle');
-    if (error) return;
-    const b = $('#menu button[data-vue="commandes_clients"]');
+  function pastilleMenu(vue, n) {
+    const b = $(`#menu button[data-vue="${vue}"]`);
     if (!b) return;
-    b.innerHTML = `Commandes du site${count ? ` <span class="pastille" aria-label="${count} nouvelle(s)">${count}</span>` : ''}`;
-    if (dernierNbNouvelles !== null && count > dernierNbNouvelles) toast(`Nouvelle commande reçue sur le site (${count} à traiter)`);
-    dernierNbNouvelles = count;
+    $('.pastille', b)?.remove();
+    if (n) b.insertAdjacentHTML('beforeend', `<span class="pastille" aria-label="${n} à traiter">${n > 99 ? '99+' : n}</span>`);
   }
-
-  const vueAccueil = () => (moi.role === 'admin' ? 'tableau' : 'ventes');
 
   async function afficher(vue, silencieux = false) {
-    if (vue === 'tableau' && moi.role !== 'admin') vue = 'ventes';
+    if (!vuesAutorisees().includes(vue)) vue = vueAccueil();
+    const change = vue !== vueActive;
     vueActive = vue;
-    $$('#menu button').forEach((b) => b.classList.toggle('actif', b.dataset.vue === vue));
+    if (change) { etatListe.page = 1; etatListe.filtres = {}; etatListe.tri = null; }
+    $$('#menu button').forEach((b) => { b.classList.toggle('actif', b.dataset.vue === vue); if (b.dataset.vue === vue) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
+    if (!silencieux) {
+      if (location.hash.slice(1) !== vue) history.replaceState(null, '', `#${vue}`);
+      $('#titre-vue').textContent = titreVue(vue);
+      document.title = `${titreVue(vue)} – ${CFG.nomEntreprise || 'GestPro'}`;
+      $('#actions-vue').innerHTML = '';
+      $('#vue').innerHTML = chargement(6, vue === 'tableau');
+      const v = $('#vue'); v.classList.remove('entree'); void v.offsetWidth; v.classList.add('entree');
+      if (change) $('#contenu').scrollTo?.(0, 0), scrollTo(0, 0);
+    }
     try {
-      if (vue === 'tableau') await vueTableau(silencieux);
-      else if (vue === 'utilisateurs') await vueUtilisateurs();
+      if (vue === 'utilisateurs') await vueUtilisateurs();
       else if (vue === 'commandes_clients') await vueCommandesClients(silencieux);
+      else if (GP.vues[vue]) await GP.vues[vue](silencieux);
       else await vueEntite(vue, silencieux);
     } catch (e) {
-      if (!silencieux) {
-        $('#vue').innerHTML = `<div class="bloc"><p class="erreur">${esc(messageErreur(e))}</p></div>`;
+      if (!silencieux && vueActive === vue) {
+        $('#vue').innerHTML = `<div class="bloc"><p class="erreur">${esc(messageErreur(e))}</p><br><button class="btn" id="btn-reessayer">Réessayer</button></div>`;
+        $('#btn-reessayer').onclick = () => afficher(vue);
       }
     }
   }
 
   /* ------------------------------------------------------------------
-   * Tableau de bord
-   * ------------------------------------------------------------------ */
-  async function vueTableau() {
-    $('#titre-vue').textContent = 'Tableau de bord';
-    $('#actions-vue').innerHTML = '';
-    const [{ data: t, error }, { data: dernieres, error: e2 }] = await Promise.all([
-      sb.rpc('tableau_de_bord'),
-      sb.from('ventes').select('id, date, quantite, montant, client:clients!client_id(nom), produit:produits!produit_id(designation)')
-        .order('date', { ascending: false }).order('id', { ascending: false }).limit(8),
-    ]);
-    if (error) throw error;
-    if (e2) throw e2;
-    if (vueActive !== 'tableau') return;
-    const resultat = t.ca - t.depenses;
-    const resultatMois = t.ca_mois - t.depenses_mois;
-    const kpi = (lib, val, sous = '', cls = '') => `<div class="kpi ${cls}"><div class="lib">${esc(lib)}</div><div class="val">${esc(val)}</div>${sous ? `<div class="sous">${esc(sous)}</div>` : ''}</div>`;
-    $('#vue').innerHTML = `
-      <div class="kpis">
-        ${kpi("Chiffre d'affaires", fcfa(t.ca), `Ce mois : ${fcfa(t.ca_mois)}`)}
-        ${kpi('Dépenses', fcfa(t.depenses), `Ce mois : ${fcfa(t.depenses_mois)}`)}
-        ${kpi('Résultat', fcfa(resultat), `Ce mois : ${fcfa(resultatMois)}`, resultat >= 0 ? 'positif' : 'negatif')}
-        ${kpi('Valeur du stock', fcfa(t.valeur_stock), "Au prix d'achat")}
-        ${kpi('Commandes en attente', nf.format(t.commandes_attente))}
-        ${kpi('Livraisons en cours', nf.format(t.livraisons_cours))}
-        ${kpi('Clients', nf.format(t.nb_clients))}
-        ${kpi('Alertes de stock', nf.format(t.alertes.length), '', t.alertes.length ? 'negatif' : '')}
-      </div>
-      <div class="grille-2">
-        <div class="bloc"><h3>Stock bas</h3>
-          ${t.alertes.length ? `<div class="table-wrap"><table><thead><tr><th>Produit</th><th class="num">Stock</th><th class="num">Seuil</th></tr></thead><tbody>
-            ${t.alertes.map((a) => `<tr><td>${esc(a.designation)}</td><td class="num">${nf.format(a.quantite)}</td><td class="num">${nf.format(a.seuil)}</td></tr>`).join('')}
-          </tbody></table></div>` : '<p class="vide">Aucun produit sous le seuil d’alerte.</p>'}
-        </div>
-        <div class="bloc"><h3>Dernières ventes</h3>
-          ${dernieres.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Produit</th><th>Client</th><th class="num">Montant</th></tr></thead><tbody>
-            ${dernieres.map((v) => `<tr><td>${dateFr(v.date)}</td><td>${esc(v.produit?.designation)} × ${v.quantite}</td><td>${esc(v.client?.nom || '—')}</td><td class="num">${fcfa(v.montant)}</td></tr>`).join('')}
-          </tbody></table></div>` : '<p class="vide">Aucune vente enregistrée.</p>'}
-        </div>
-      </div>`;
-  }
-
-  /* ------------------------------------------------------------------
-   * Écrans des entités
+   * Écrans des entités (liste, recherche, filtres, tri, pagination)
    * ------------------------------------------------------------------ */
   const champsListe = (ent) => ent.champs.filter((c) => c.liste !== false);
   const champsForm = (ent) => ent.champs.filter((c) => c.form !== false);
 
   function requeteSelect(ent) {
     const jointures = ent.champs
-      .filter((c) => c.type === 'ref' && !c.sansJointure && c.liste !== false)
+      .filter((c) => c.type === 'ref' && !c.sansJointure)
       .map((c) => `r_${c.k}:${c.ref}!${c.k}(${COLONNE_REF[c.ref]})`);
     return ['*', ...jointures].join(', ');
   }
 
   function valeurAffichee(c, r) {
+    if (c.calc) return c.calc(r);
     const v = r[c.k];
     if (c.type === 'ref') {
       if (v == null) return '';
@@ -388,7 +506,7 @@
       return r['r_' + c.k]?.[COLONNE_REF[c.ref]] ?? `#${v}`;
     }
     if (c.type === 'money') return fcfa(v);
-    if (c.type === 'bool') return v ? 'Oui' : 'Non';
+    if (c.type === 'bool') return v ? (c.badgeOui || 'Oui') : (c.badgeNon || 'Non');
     if (c.type === 'photo') return v ? 'Oui' : '';
     if (c.type === 'date') return dateFr(v);
     if (c.num) return nf.format(v ?? 0);
@@ -396,76 +514,141 @@
   }
 
   function celluleHTML(c, r) {
+    const lab = `data-label="${esc(c.l)}"`;
+    const cls = c.principal ? 'principal-cellule' : '';
+    if (c.calcHTML) return `<td ${lab} class="${cls} ${c.num ? 'num' : ''}">${c.calcHTML(r)}</td>`;
     if (c.type === 'photo') {
-      return `<td class="vignette">${r[c.k] ? `<img src="${esc(r[c.k])}" alt="" loading="lazy" width="44" height="44">` : '<span class="sans-photo" aria-label="Pas de photo">—</span>'}</td>`;
+      return `<td class="vignette" data-label="">${r[c.k] ? `<img src="${esc(r[c.k])}" alt="" loading="lazy" width="44" height="44">` : '<span class="sans-photo" aria-label="Pas de photo">—</span>'}</td>`;
     }
-    if (c.type === 'bool') return `<td>${r[c.k] ? '<span class="badge vert">En ligne</span>' : '<span class="badge">Non</span>'}</td>`;
-    const brut = valeurAffichee(c, r);
-    if (c.badge && r[c.k]) return `<td><span class="badge ${COULEURS_STATUT[r[c.k]] || ''}">${esc(brut)}</span></td>`;
+    if (c.type === 'bool') return `<td ${lab}>${r[c.k] ? badge(c.badgeOui || 'Oui', 'vert') : badge(c.badgeNon || 'Non')}</td>`;
+    const brut = c.calc && c.type === 'money' ? fcfa(c.calc(r)) : valeurAffichee(c, r);
+    if (c.badge && brut) return `<td ${lab}>${badge(brut, COULEURS_STATUT[brut] || '')}</td>`;
     const num = c.type === 'money' || c.num;
-    return `<td class="${num ? 'num' : c.type === 'textarea' ? 'texte' : ''}">${esc(brut)}</td>`;
+    return `<td ${lab} class="${cls} ${num ? 'num' : c.type === 'textarea' ? 'texte' : ''}">${esc(brut)}</td>`;
   }
+
+  const peutAjouter = (ent) => peutEcrire() || (estCaissier() && ent.ajoutCaissier);
 
   async function vueEntite(cle, silencieux) {
     const ent = ENTITES[cle];
-    $('#titre-vue').textContent = ent.titre;
     if (!silencieux) {
+      const boutons = (peutEcrire() && ent.boutonsEntete) ? ent.boutonsEntete() : [];
       $('#actions-vue').innerHTML = `
-        <button class="btn" id="btn-csv">Exporter CSV</button>
-        ${peutEcrire() ? `<button class="btn primaire" id="btn-ajouter">+ Ajouter</button>` : ''}`;
+        <button class="btn" id="btn-csv" type="button">${icone('export')} Exporter CSV</button>
+        ${boutons.map((b) => `<button class="btn" id="${b.id}" type="button">${icone(b.icone)} ${esc(b.libelle)}</button>`).join('')}
+        ${peutAjouter(ent) ? `<button class="btn primaire" id="btn-ajouter" type="button">${icone('plus')} Ajouter</button>` : ''}`;
+      boutons.forEach((b) => ($(`#${b.id}`).onclick = b.action));
+      const rech = GP.rechercheInitiale || '';
+      GP.rechercheInitiale = '';
+      if (GP.filtreInitial) { Object.assign(etatListe.filtres, GP.filtreInitial); GP.filtreInitial = null; }
       $('#vue').innerHTML = `
-        ${ent.aide ? `<p class="note">${esc(ent.aide)}</p><br>` : ''}
-        <div class="outils"><input type="search" id="recherche" placeholder="Rechercher…" aria-label="Rechercher"></div>
-        <div id="liste"><p class="vide">Chargement…</p></div>`;
-      $('#recherche').oninput = () => dessinerListe(cle);
+        ${ent.aide ? `<p class="encart info">${esc(ent.aide)}</p><br>` : ''}
+        <div class="outils">
+          <input type="search" id="recherche" placeholder="Rechercher…" aria-label="Rechercher dans ${esc(ent.titre.toLowerCase())}" value="${esc(rech)}">
+          ${(ent.filtres || []).map((f) => `<select id="filtre-${f.k}" aria-label="${esc(f.l)}" data-filtre="${f.k}"><option value="">${esc(f.l)} : tous</option></select>`).join('')}
+          ${ent.tris ? `<select id="tri" aria-label="Trier">${ent.tris.map(([v, l]) => `<option value="${v}">Trier : ${esc(l)}</option>`).join('')}</select>` : ''}
+        </div>
+        <div id="liste">${chargement(6)}</div>`;
+      $('#recherche').oninput = attendre(() => { etatListe.page = 1; dessinerListe(cle); }, 150);
+      $$('[data-filtre]').forEach((s) => (s.onchange = () => { etatListe.filtres[s.dataset.filtre] = s.value; etatListe.page = 1; dessinerListe(cle); }));
+      if ($('#tri')) $('#tri').onchange = () => { etatListe.tri = $('#tri').value; dessinerListe(cle); };
       $('#btn-csv').onclick = () => exporterCSV(cle);
-      if (peutEcrire()) $('#btn-ajouter').onclick = () => formulaire(cle, null);
+      if (peutAjouter(ent)) $('#btn-ajouter').onclick = () => formulaire(cle, null);
     }
     let q = sb.from(cle).select(requeteSelect(ent));
     for (const [col, asc] of ent.ordre) q = q.order(col, { ascending: asc });
-    const { data, error } = await q.limit(2000);
+    const { data, error } = await q.limit(5000);
     if (error) throw error;
     if (vueActive !== cle) return;
     lignes = data;
+    // options des filtres (selon les données)
+    for (const f of ent.filtres || []) {
+      const s = $(`#filtre-${f.k}`);
+      if (!s) continue;
+      const val = etatListe.filtres[f.k] || '';
+      s.innerHTML = `<option value="">${esc(f.l)} : tous</option>${f.options(lignes).map((o) => `<option ${o === val ? 'selected' : ''}>${esc(o)}</option>`).join('')}`;
+    }
     dessinerListe(cle);
   }
 
   function lignesFiltrees(cle) {
     const ent = ENTITES[cle];
-    const terme = ($('#recherche')?.value || '').trim().toLowerCase();
-    if (!terme) return lignes;
-    return lignes.filter((r) => ent.champs.some((c) => String(valeurAffichee(c, r)).toLowerCase().includes(terme)));
+    const terme = normaliser($('#recherche')?.value || '');
+    let rows = lignes;
+    for (const f of ent.filtres || []) {
+      const v = etatListe.filtres[f.k];
+      if (v) rows = rows.filter((r) => f.test(r, v));
+    }
+    if (terme) {
+      const mots = terme.split(' ');
+      rows = rows.filter((r) => {
+        const texte = normaliser(ent.champs.map((c) => (c.type === 'photo' ? '' : valeurAffichee(c, r))).join(' ') + ' ' + [r.marque, r.reference, r.code_barres, r.contenance].filter(Boolean).join(' '));
+        return mots.every((m) => texte.includes(m));
+      });
+    }
+    const tri = etatListe.tri;
+    if (tri) {
+      const desc = tri.startsWith('-'), k = tri.replace('-', '');
+      rows = [...rows].sort((a, b) => {
+        const x = a[k], y = b[k];
+        const c = typeof x === 'number' || !isNaN(Number(x)) && x !== null && x !== '' ? Number(x) - Number(y) : String(x ?? '').localeCompare(String(y ?? ''), 'fr');
+        return desc ? -c : c;
+      });
+    }
+    return rows;
   }
 
   function dessinerListe(cle) {
     const ent = ENTITES[cle];
     const cols = champsListe(ent);
-    const rows = lignesFiltrees(cle);
+    const toutes = lignesFiltrees(cle);
     const zone = $('#liste');
     if (!zone) return;
-    if (!rows.length) {
-      zone.innerHTML = `<div class="table-wrap"><p class="vide">${lignes.length ? 'Aucun résultat.' : 'Aucun enregistrement pour le moment.'}</p></div>`;
+    if (!toutes.length) {
+      zone.innerHTML = `<div class="table-wrap"><p class="vide">${lignes.length ? 'Aucun résultat pour cette recherche.' : 'Aucun enregistrement pour le moment.'}</p></div>`;
       return;
     }
+    const parPage = ent.parPage || 50;
+    const pages = Math.max(1, Math.ceil(toutes.length / parPage));
+    etatListe.page = Math.min(etatListe.page, pages);
+    const rows = toutes.slice((etatListe.page - 1) * parPage, etatListe.page * parPage);
     const totaux = cols.filter((c) => c.total);
+    const ecriture = peutEcrire();
+    const actionsDe = (r) => {
+      const extras = (ent.actionsLigne ? ent.actionsLigne(r) : []).filter((a) => ecriture || a.lecture);
+      const modif = ecriture && (!ent.modifiable || ent.modifiable(r));
+      if (!extras.length && !modif) return '';
+      return `<span class="acts-groupe">
+        ${extras.map((a) => `<button class="btn-icone petit" type="button" data-act="${a.cle}" data-id="${r.id}" title="${esc(a.titre)}" aria-label="${esc(a.titre)}">${icone(a.icone)}</button>`).join('')}
+        ${modif ? `<button class="btn-icone petit" type="button" data-mod="${r.id}" title="Modifier" aria-label="Modifier">${icone('crayon')}</button>
+        <button class="btn-icone petit danger" type="button" data-sup="${r.id}" title="Supprimer" aria-label="Supprimer">${icone('corbeille')}</button>` : ''}
+      </span>`;
+    };
+    const avecActions = rows.some((r) => actionsDe(r));
     zone.innerHTML = `
-      <div class="table-wrap"><table>
-        <thead><tr>${cols.map((c) => `<th class="${c.type === 'money' || c.num ? 'num' : ''}">${esc(c.l)}</th>`).join('')}${peutEcrire() ? '<th></th>' : ''}</tr></thead>
+      <div class="table-wrap"><table class="cartes">
+        <thead><tr>${cols.map((c) => `<th class="${c.type === 'money' || c.num ? 'num' : ''}">${esc(c.type === 'photo' ? '' : c.l)}</th>`).join('')}${avecActions ? '<th><span class="visuellement-cache">Actions</span></th>' : ''}</tr></thead>
         <tbody>${rows.map((r) => `
           <tr class="${ent.classeLigne ? ent.classeLigne(r) : ''}">
             ${cols.map((c) => celluleHTML(c, r)).join('')}
-            ${peutEcrire() ? `<td class="acts"><button class="btn petit" data-mod="${r.id}">Modifier</button><button class="btn petit danger" data-sup="${r.id}">Supprimer</button></td>` : ''}
+            ${avecActions ? `<td class="acts" data-label="">${actionsDe(r)}</td>` : ''}
           </tr>`).join('')}
         </tbody>
       </table></div>
-      <div class="compteur">${nf.format(rows.length)} élément(s)${totaux.map((c) => ` · Total ${esc(c.l.toLowerCase())} : <strong>${fcfa(rows.reduce((s, r) => s + Number(r[c.k] || 0), 0))}</strong>`).join('')}</div>`;
+      <div class="compteur"><span>${nf.format(toutes.length)} élément(s)</span>${totaux.map((c) => `<span>Total ${esc(c.l.toLowerCase())} : <strong>${fcfa(toutes.reduce((s, r) => s + Number(c.calc ? c.calc(r) : r[c.k] || 0), 0))}</strong></span>`).join('')}
+        ${pages > 1 ? `<span class="pagination"><button class="btn petit" type="button" data-page="-1" ${etatListe.page === 1 ? 'disabled' : ''}>‹ Précédent</button><span>Page ${etatListe.page} / ${pages}</span><button class="btn petit" type="button" data-page="1" ${etatListe.page === pages ? 'disabled' : ''}>Suivant ›</button></span>` : ''}
+      </div>`;
     $$('[data-mod]', zone).forEach((b) => (b.onclick = () => formulaire(cle, lignes.find((r) => r.id == b.dataset.mod))));
     $$('[data-sup]', zone).forEach((b) => (b.onclick = () => supprimer(cle, Number(b.dataset.sup))));
+    $$('[data-act]', zone).forEach((b) => (b.onclick = () => {
+      const r = lignes.find((x) => x.id == b.dataset.id);
+      ent.actionsLigne(r).find((a) => a.cle === b.dataset.act)?.action();
+    }));
+    $$('[data-page]', zone).forEach((b) => (b.onclick = () => { etatListe.page += Number(b.dataset.page); dessinerListe(cle); $('#liste').scrollIntoView({ block: 'start', behavior: reduit() ? 'auto' : 'smooth' }); }));
   }
 
   // --- Saisie libre du nom d'un produit -----------------------------
   const nomProduit = (p) => `${p.designation}${p.reference ? ` (${p.reference})` : ''}`;
-  const normaliser = (t) => String(t ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
 
   // Retrouve le produit correspondant au texte tapé (sans tenir compte des accents ni des majuscules)
   function trouverProduit(texte, produits) {
@@ -480,21 +663,24 @@
 
   async function chargerOptions(ref) {
     const d = LIBELLES_REF[ref];
-    const { data, error } = await sb.from(ref).select(d.cols).order(d.ordre, { ascending: !d.desc }).limit(2000);
+    const { data, error } = await sb.from(ref).select(d.cols).order(d.ordre, { ascending: !d.desc }).limit(5000);
     if (error) throw error;
     return data;
   }
 
-  function champHTML(c, val, options) {
+  function champHTML(c, val, options, enModification) {
     const id = `f_${c.k}`;
     const req = c.req ? 'required' : '';
     const etiquette = `${esc(c.l)}${c.req ? ' *' : ''}`;
     let input;
+    if (c.creationSeulement && enModification) {
+      return `<div><label>${esc(c.l)}</label><div class="lecture-seule">${esc(nf.format(val || 0))}</div><p class="note">Pour changer le stock : bouton « Ajuster le stock » de la liste (l’historique est conservé).</p></div>`;
+    }
     switch (c.type) {
       case 'textarea':
         input = `<textarea id="${id}" name="${c.k}" ${c.max ? `maxlength="${c.max}"` : ''} ${req}>${esc(val)}</textarea>`; break;
       case 'bool':
-        input = `<select id="${id}" name="${c.k}"><option value="false" ${val ? '' : 'selected'}>Non : pas affiché sur le site</option><option value="true" ${val ? 'selected' : ''}>Oui : affiché dans la boutique en ligne</option></select>`; break;
+        input = `<select id="${id}" name="${c.k}"><option value="false" ${val ? '' : 'selected'}>${esc(c.non || 'Non')}</option><option value="true" ${val ? 'selected' : ''}>${esc(c.oui || 'Oui')}</option></select>`; break;
       case 'photo':
         input = `<div class="champ-photo">
             <img class="apercu-photo" id="apercu-${c.k}" alt="Aperçu de la photo" ${val ? `src="${esc(val)}"` : 'hidden'}>
@@ -507,15 +693,14 @@
           </div>`;
         break;
       case 'select':
-        input = `<select id="${id}" name="${c.k}" ${req}>${c.opts.map((o) => `<option ${o === val ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`; break;
+        input = `<select id="${id}" name="${c.k}" ${req}>${c.vide ? `<option value="">${esc(c.vide)}</option>` : ''}${c.opts.map((o) => `<option ${o === val ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`; break;
       case 'liste':
         input = `<input id="${id}" name="${c.k}" list="dl_${c.k}" value="${esc(val)}" ${req}><datalist id="dl_${c.k}">${c.opts.map((o) => `<option value="${esc(o)}">`).join('')}</datalist>`; break;
       case 'ref': {
         if (c.saisie) {
           const actuel = options.find((o) => o.id == val);
           input = `<input id="${id}" name="${c.k}" list="dl_${c.k}" value="${esc(actuel ? nomProduit(actuel) : '')}" ${req} autocomplete="off" placeholder="Ex. : Moët & Chandon Impérial">`
-            + `<datalist id="dl_${c.k}">${options.map((o) => `<option value="${esc(nomProduit(o))}" label="${esc(`stock : ${o.quantite}`)}">`).join('')}</datalist>`
-            + (c.aide ? `<p class="note">${esc(c.aide)}</p>` : '');
+            + `<datalist id="dl_${c.k}">${options.filter((o) => o.actif !== false || o.id == val).map((o) => `<option value="${esc(nomProduit(o))}" label="${esc(`stock : ${o.quantite}`)}">`).join('')}</datalist>`;
           break;
         }
         const lib = LIBELLES_REF[c.ref].libelle;
@@ -529,7 +714,8 @@
       default:
         input = `<input id="${id}" name="${c.k}" type="${c.type || 'text'}" value="${esc(val)}" ${req}>`;
     }
-    return `<div class="${c.large || c.type === 'textarea' || c.type === 'photo' ? 'large' : ''}"><label for="${id}">${etiquette}</label>${input}</div>`;
+    const aide = (!enModification && c.aideCreation) || c.aide;
+    return `<div class="${c.large || c.type === 'textarea' || c.type === 'photo' ? 'large' : ''}"><label for="${id}">${etiquette}</label>${input}${aide ? `<p class="note">${esc(aide)}</p>` : ''}</div>`;
   }
 
   async function formulaire(cle, ligne) {
@@ -545,7 +731,8 @@
     const valeurInitiale = (c) => (ligne ? ligne[c.k] ?? '' : c.defaut ? c.defaut() : '');
     ouvrirDialogue({
       titre: `${ligne ? 'Modifier' : 'Ajouter'} ${ent.article}`,
-      corps: champs.map((c) => champHTML(c, valeurInitiale(c), options[c.ref] || [])).join(''),
+      corps: champs.map((c) => champHTML(c, valeurInitiale(c), options[c.ref] || [], !!ligne)).join(''),
+      large: champs.length > 9,
       apres: (form) => {
         champs.filter((c) => c.type === 'photo').forEach((c) => brancherPhoto(form, c));
         for (const [k, fn] of Object.entries(ent.surChange || {})) {
@@ -560,8 +747,9 @@
       },
       onOk: async (form) => {
         const donnees = {};
-        let aCreer = null;   // produit tapé qui n'existe pas encore (commande fournisseur)
+        let aCreer = null;   // produit tapé qui n'existe pas encore (achat fournisseur)
         for (const c of champs) {
+          if (c.creationSeulement && ligne) continue;
           if (c.type === 'photo') {
             const fichier = form.querySelector(`#f_${c.k}`).__photo;
             donnees[c.k] = fichier ? await envoyerPhoto(fichier) : (form[c.k].value || null);
@@ -574,7 +762,7 @@
             const p = trouverProduit(v, options[c.ref] || []);
             if (p) donnees[c.k] = p.id;
             else if (c.creerSiAbsent) aCreer = { champ: c.k, designation: v.slice(0, 200) };
-            else throw new Error(`« ${v} » n'est pas dans le stock. Choisissez un produit proposé dans la liste, ou ajoutez-le d'abord dans Stock (ou via une commande fournisseur).`);
+            else throw new Error(`« ${v} » n'est pas dans le stock. Choisissez un produit proposé dans la liste, ou ajoutez-le d'abord dans Produits.`);
             continue;
           }
           if (v === '') donnees[c.k] = null;
@@ -582,6 +770,10 @@
           else donnees[c.k] = v;
           // Les champs avec valeur par défaut en base ne doivent pas recevoir null
           if (donnees[c.k] === null && c.defaut && !c.req) delete donnees[c.k];
+        }
+        if (cle === 'commandes' && donnees.montant_paye != null && donnees.quantite) {
+          const total = donnees.quantite * (donnees.prix_unitaire || 0);
+          if (donnees.montant_paye > total) throw new Error(`Le montant payé (${fcfa(donnees.montant_paye)}) dépasse le montant de l’achat (${fcfa(total)}).`);
         }
         let nouveauProduit = null;
         if (aCreer) {
@@ -602,8 +794,9 @@
           if (nouveauProduit) await sb.from('produits').delete().eq('id', nouveauProduit);
           throw error;
         }
-        toast(aCreer ? `« ${aCreer.designation} » ajouté au stock, ${ent.article.replace(/^une? /, '')} enregistrée` : (ligne ? 'Modifications enregistrées' : 'Ajouté'));
+        toast(aCreer ? `« ${aCreer.designation} » ajouté au stock, achat enregistré` : (ligne ? 'Modifications enregistrées' : 'Ajouté'), 'ok');
         afficher(cle, true);
+        chargerNotifications();
       },
     });
   }
@@ -611,23 +804,17 @@
   /* ------------------------------------------------------------------
    * Commandes passées depuis la boutique en ligne
    * ------------------------------------------------------------------ */
-  const STATUTS_SITE = { 'nouvelle': 'orange', 'confirmée': 'accent', 'livrée': 'vert', 'annulée': 'rouge' };
-  const lienWhatsApp = (tel, texte) => {
-    let n = String(tel).replace(/\D/g, '');
-    if (n.length === 10 && n.startsWith('0')) n = '225' + n;   // numéro ivoirien local
-    return `https://wa.me/${n}?text=${encodeURIComponent(texte)}`;
-  };
+  const STATUTS_SITE = { 'nouvelle': 'orange', 'confirmée': 'bleu', 'livrée': 'vert', 'annulée': 'rouge' };
   let filtreStatut = 'à traiter';
 
   async function vueCommandesClients(silencieux) {
-    $('#titre-vue').textContent = 'Commandes du site';
     if (!silencieux) {
       $('#actions-vue').innerHTML = `<label class="filtre-statut">Afficher
         <select id="filtre-statut">
           ${['à traiter', 'toutes', 'nouvelle', 'confirmée', 'livrée', 'annulée'].map((v) => `<option ${v === filtreStatut ? 'selected' : ''}>${v}</option>`).join('')}
         </select></label>`;
       $('#filtre-statut').onchange = (e) => { filtreStatut = e.target.value; afficher('commandes_clients', true); };
-      $('#vue').innerHTML = `<p class="note">Commandes envoyées par les visiteurs depuis la boutique en ligne. Les prix ont été recalculés par la base. Le stock ne baisse qu’au clic sur « Enregistrer en ventes », après votre confirmation avec le client.</p><br><div id="liste"><p class="vide">Chargement…</p></div>`;
+      $('#vue').innerHTML = `<p class="encart info">Commandes envoyées par les visiteurs depuis la boutique en ligne. Les prix ont été recalculés par la base. Le stock ne baisse qu’au clic sur « Enregistrer en ventes », après votre confirmation avec le client.</p><br><div id="liste">${chargement(4)}</div>`;
     }
     let q = sb.from('commandes_clients').select('*').order('created_at', { ascending: false }).limit(300);
     if (filtreStatut === 'à traiter') q = q.in('statut', ['nouvelle', 'confirmée']);
@@ -635,41 +822,41 @@
     const { data, error } = await q;
     if (error) throw error;
     if (vueActive !== 'commandes_clients') return;
-    majPastilleCommandes();
+    chargerNotifications();
     const zone = $('#liste');
     if (!data.length) {
       zone.innerHTML = `<div class="table-wrap"><p class="vide">${filtreStatut === 'à traiter' ? 'Aucune commande à traiter pour le moment.' : 'Aucune commande.'}</p></div>`;
       return;
     }
-    zone.innerHTML = `<div class="table-wrap"><table>
+    zone.innerHTML = `<div class="table-wrap"><table class="cartes">
       <thead><tr><th>N°</th><th>Reçue le</th><th>Client</th><th>Articles</th><th class="num">Total</th><th>Statut</th><th></th></tr></thead>
       <tbody>${data.map((c) => `
         <tr>
-          <td><strong>${c.id}</strong></td>
-          <td>${dateHeureFr(c.created_at)}</td>
-          <td class="texte"><strong>${esc(c.nom)}</strong><br><a href="${esc(lienWhatsApp(c.telephone, `Bonjour ${c.nom}, nous avons bien reçu votre commande n°${c.id} au Paradis des Bavins.`))}" target="_blank" rel="noopener">${esc(c.telephone)}</a>${c.note ? `<br><span class="note">« ${esc(c.note)} »</span>` : ''}</td>
-          <td class="texte">${c.lignes.map((l) => `${nf.format(l.quantite)} × ${esc(l.designation)} <span class="note">(${fcfa(l.prix_unitaire)})</span>`).join('<br>')}</td>
-          <td class="num"><strong>${fcfa(c.total)}</strong></td>
-          <td>${peutEcrire()
+          <td class="principal-cellule" data-label="N°"><strong>Commande n°${c.id}</strong></td>
+          <td data-label="Reçue le">${dateHeureFr(c.created_at)}</td>
+          <td class="texte" data-label="Client"><span><strong>${esc(c.nom)}</strong><br><a href="${esc(lienWhatsApp(c.telephone, `Bonjour ${c.nom}, nous avons bien reçu votre commande n°${c.id} au Paradis des Bavins.`))}" target="_blank" rel="noopener">${esc(c.telephone)}</a>${c.note ? `<br><span class="note">« ${esc(c.note)} »</span>` : ''}</span></td>
+          <td class="texte" data-label="Articles"><span>${c.lignes.map((l) => `${nf.format(l.quantite)} × ${esc(l.designation)} <span class="note">(${fcfa(l.prix_unitaire)})</span>`).join('<br>')}</span></td>
+          <td class="num" data-label="Total"><strong>${fcfa(c.total)}</strong></td>
+          <td data-label="Statut">${peutEcrire()
             ? `<select data-statut="${c.id}" aria-label="Statut de la commande ${c.id}">${Object.keys(STATUTS_SITE).map((st) => `<option ${st === c.statut ? 'selected' : ''}>${st}</option>`).join('')}</select>`
-            : `<span class="badge ${STATUTS_SITE[c.statut]}">${esc(c.statut)}</span>`}</td>
-          <td class="acts">${c.ventes_creees
-            ? '<span class="badge vert">Ventes enregistrées</span>'
-            : (peutEcrire() && c.statut !== 'annulée' ? `<button class="btn petit" data-confirmer="${c.id}">Enregistrer en ventes</button>` : '')}</td>
+            : badge(c.statut, STATUTS_SITE[c.statut])}</td>
+          <td class="acts" data-label="">${c.ventes_creees
+            ? badge('Ventes enregistrées', 'vert')
+            : (peutEcrire() && c.statut !== 'annulée' ? `<button class="btn petit" type="button" data-confirmer="${c.id}">Enregistrer en ventes</button>` : '')}</td>
         </tr>`).join('')}
       </tbody></table></div>
       <div class="compteur">${nf.format(data.length)} commande(s) · Total ${fcfa(data.reduce((t, c) => t + Number(c.total), 0))}</div>`;
     $$('[data-statut]', zone).forEach((sel) => (sel.onchange = async () => {
       const { error: e } = await sb.from('commandes_clients').update({ statut: sel.value }).eq('id', sel.dataset.statut);
-      if (e) toast(messageErreur(e), true); else toast(`Commande n°${sel.dataset.statut} : ${sel.value}`);
+      if (e) toast(messageErreur(e), true); else toast(`Commande n°${sel.dataset.statut} : ${sel.value}`, 'ok');
       afficher('commandes_clients', true);
     }));
     $$('[data-confirmer]', zone).forEach((b) => (b.onclick = async () => {
       if (!confirm(`Enregistrer la commande n°${b.dataset.confirmer} en ventes ? Le stock des produits baissera.`)) return;
-      b.disabled = true;
+      b.disabled = true; b.classList.add('occupe');
       const { error: e } = await sb.rpc('confirmer_commande_client', { p_id: Number(b.dataset.confirmer) });
-      if (e) { toast(messageErreur(e), true); b.disabled = false; return; }
-      toast(`Commande n°${b.dataset.confirmer} enregistrée en ventes`);
+      if (e) { toast(messageErreur(e), true); b.disabled = false; b.classList.remove('occupe'); return; }
+      toast(`Commande n°${b.dataset.confirmer} enregistrée en ventes`, 'ok');
       afficher('commandes_clients', true);
     }));
   }
@@ -720,30 +907,148 @@
     const ent = ENTITES[cle];
     let avert = `Supprimer ${ent.article.replace(/^une? /, (m) => (m === 'un ' ? 'ce ' : 'cette '))} ? Cette action est définitive.`;
     if (cle === 'ventes') avert += '\nLa quantité vendue sera remise en stock.';
-    if (cle === 'commandes') avert += '\nSi la commande était reçue, la quantité sera retirée du stock.';
+    if (cle === 'commandes') avert += '\nSi l’achat était reçu, la quantité sera retirée du stock.';
+    if (cle === 'produits') avert += '\nAstuce : pour ne plus le vendre sans perdre son historique, passez plutôt son statut à « Archivé ».';
     if (!confirm(avert)) return;
     const { error } = await sb.from(cle).delete().eq('id', id);
     if (error) { toast(messageErreur(error), true); return; }
-    toast('Supprimé');
+    toast('Supprimé', 'ok');
     afficher(cle, true);
   }
 
   function exporterCSV(cle) {
     const ent = ENTITES[cle];
-    const cols = ent.champs;
-    const cellule = (v) => {
-      const s = String(v ?? '');
-      return /[";\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-    };
-    const brut = (c, r) => (c.type === 'money' ? (r[c.k] ?? '') : c.num ? (r[c.k] ?? '') : valeurAffichee(c, r));
-    const csv = [cols.map((c) => cellule(c.l)).join(';'),
-      ...lignesFiltrees(cle).map((r) => cols.map((c) => cellule(brut(c, r))).join(';'))].join('\r\n');
-    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${cle}-${aujourdhui()}.csv`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    const cols = ent.champs.filter((c) => c.type !== 'photo');
+    const brut = (c, r) => (c.calc ? c.calc(r) : c.type === 'money' || c.num ? (r[c.k] ?? '') : valeurAffichee(c, r));
+    telechargerCSV(cle, cols.map((c) => c.l), lignesFiltrees(cle).map((r) => cols.map((c) => brut(c, r))));
+  }
+
+  /* ------------------------------------------------------------------
+   * Recherche globale (barre du haut)
+   * ------------------------------------------------------------------ */
+  let resultats = [];
+  async function rechercherPartout(terme) {
+    const zone = $('#resultats-globaux');
+    const t = terme.trim();
+    if (t.length < 2) { zone.hidden = true; $('#recherche-globale').setAttribute('aria-expanded', 'false'); return; }
+    const motif = `%${t.replace(/[%_,()]/g, ' ')}%`;
+    const taches = [];
+    if (estCaissier()) {
+      taches.push(sb.rpc('produits_caisse').then(({ data }) => (data || []).filter((p) => normaliser(`${p.designation} ${p.reference} ${p.code_barres} ${p.marque}`).includes(normaliser(t))).slice(0, 6)
+        .map((p) => ({ type: 'Produit', libelle: p.designation, detail: `${fcfa(p.prix_vente)} · stock ${p.quantite}`, aller: () => { GP.rechercheCaisse = p.designation; afficher('caisse'); } }))));
+    } else {
+      taches.push(sb.from('produits').select('id, designation, quantite, prix_vente, reference').or(`designation.ilike.${motif},reference.ilike.${motif},code_barres.ilike.${motif},marque.ilike.${motif}`).limit(6)
+        .then(({ data }) => (data || []).map((p) => ({ type: 'Produit', libelle: p.designation, detail: `${fcfa(p.prix_vente)} · stock ${p.quantite}`, aller: () => { GP.rechercheInitiale = p.designation; afficher('produits'); } }))));
+    }
+    taches.push(sb.from('clients').select('id, nom, telephone').or(`nom.ilike.${motif},telephone.ilike.${motif}`).limit(5)
+      .then(({ data }) => (data || []).map((c) => ({ type: 'Client', libelle: c.nom, detail: c.telephone || '', aller: () => { GP.rechercheInitiale = c.nom; afficher('clients'); } }))));
+    const n = t.replace(/^n°\s*/i, '');
+    if (/^\d{1,9}$/.test(n)) {
+      taches.push(sb.from('tickets').select('id, total, date, statut').eq('id', Number(n)).limit(1)
+        .then(({ data }) => (data || []).map((k) => ({ type: 'Ticket', libelle: `Ticket n°${k.id}`, detail: `${fcfa(k.total)} · ${dateFr(k.date)}${k.statut === 'annulée' ? ' · annulé' : ''}`, aller: () => GP.ouvrirTicket?.(k.id) }))));
+    }
+    const res = (await Promise.allSettled(taches)).flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
+    if ($('#recherche-globale').value.trim() !== t) return;   // une autre frappe a suivi
+    resultats = res;
+    zone.innerHTML = res.length
+      ? res.map((r, i) => `<button type="button" class="resultat" role="option" data-i="${i}"><span class="type">${esc(r.type)}</span><span>${esc(r.libelle)}</span><span class="detail">${esc(r.detail)}</span></button>`).join('')
+      : `<p class="resultats-vide">Aucun résultat pour « ${esc(t)} »</p>`;
+    zone.hidden = false;
+    $('#recherche-globale').setAttribute('aria-expanded', 'true');
+    $$('.resultat', zone).forEach((b) => (b.onclick = () => choisirResultat(Number(b.dataset.i))));
+  }
+  function choisirResultat(i) {
+    const r = resultats[i];
+    fermerRecherche();
+    $('#recherche-globale').value = '';
+    r?.aller();
+  }
+  function fermerRecherche() { $('#resultats-globaux').hidden = true; $('#recherche-globale').setAttribute('aria-expanded', 'false'); }
+
+  /* ------------------------------------------------------------------
+   * Notifications (événements réels : stock, péremptions, commandes du
+   * site, crédits en retard, journal des opérations)
+   * ------------------------------------------------------------------ */
+  let notifs = [];
+  let dernierNbNonLues = 0;
+  const cleLues = () => `gestpro-notifs-lues-${moi?.id}`;
+  const lirelues = () => { try { return new Set(JSON.parse(localStorage.getItem(cleLues()) || '[]')); } catch { return new Set(); } };
+  const ecrireLues = (s) => { try { localStorage.setItem(cleLues(), JSON.stringify([...s].slice(-800))); } catch { /* stockage indisponible */ } };
+
+  async function chargerNotifications() {
+    if (!moi || !sb) return;
+    const liste = [];
+    const taches = [];
+    // stock : faible, rupture, péremption
+    taches.push((estCaissier()
+      ? sb.rpc('produits_caisse').then(({ data }) => data || [])
+      : sb.from('produits').select('id, designation, quantite, seuil_alerte, date_peremption, actif').eq('actif', true).limit(5000).then(({ data }) => data || []))
+      .then((produits) => {
+        const limite = isoLocal(new Date(Date.now() + 30 * 864e5));
+        for (const p of produits) {
+          if (p.quantite <= 0) liste.push({ cle: `rupture:${p.id}`, niveau: 'alerte', groupe: 'À surveiller', texte: `Rupture de stock : ${p.designation}`, icone: 'alerte', aller: () => { GP.filtreInitial = { etat: 'Rupture' }; afficher(estCaissier() ? 'caisse' : 'produits'); } });
+          else if (p.quantite <= p.seuil_alerte) liste.push({ cle: `faible:${p.id}:${p.quantite}`, niveau: 'attention', groupe: 'À surveiller', texte: `Stock faible : ${p.designation} (${p.quantite} restant${p.quantite > 1 ? 's' : ''})`, icone: 'produits', aller: () => { GP.filtreInitial = { etat: 'Stock faible' }; afficher(estCaissier() ? 'caisse' : 'produits'); } });
+          if (p.date_peremption && p.date_peremption <= limite && p.quantite > 0) liste.push({ cle: `peremption:${p.id}:${p.date_peremption}`, niveau: p.date_peremption < aujourdhui() ? 'alerte' : 'attention', groupe: 'À surveiller', texte: `${p.date_peremption < aujourdhui() ? 'Périmé' : 'Péremption proche'} : ${p.designation} (${dateFr(p.date_peremption)})`, icone: 'alerte', aller: () => { GP.filtreInitial = { etat: 'Péremption sous 30 jours' }; afficher('produits'); } });
+        }
+      }));
+    // commandes du site
+    taches.push(sb.from('commandes_clients').select('id, nom, total, created_at').eq('statut', 'nouvelle').order('created_at', { ascending: false }).limit(50)
+      .then(({ data }) => {
+        pastilleMenu('commandes_clients', (data || []).length);
+        for (const c of data || []) liste.push({ cle: `site:${c.id}`, niveau: 'info', groupe: 'À surveiller', date: c.created_at, texte: `Nouvelle commande du site n°${c.id} : ${c.nom} (${fcfa(c.total)})`, icone: 'web', aller: () => afficher('commandes_clients') });
+      }));
+    // crédits en retard
+    taches.push(sb.rpc('liste_credits', { p_tous: false }).then(({ data }) => {
+      const retards = (data || []).filter((c) => c.statut === 'en retard');
+      pastilleMenu('credits', retards.length);
+      for (const c of retards) liste.push({ cle: `retard:${c.id}:${c.paye}`, niveau: 'attention', groupe: 'À surveiller', texte: `Crédit en retard : ${c.client || 'client'} — ${fcfa(c.retard)} attendus (vente n°${c.id})`, icone: 'credit', aller: () => afficher('credits') });
+    }));
+    // journal
+    if (!estCaissier()) {
+      taches.push(sb.from('journal').select('id, created_at, categorie, niveau, message, reference').order('created_at', { ascending: false }).limit(40)
+        .then(({ data }) => {
+          for (const j of data || []) liste.push({ cle: `journal:${j.id}`, niveau: j.niveau === 'info' ? (j.categorie === 'vente' ? 'ok' : 'info') : j.niveau, groupe: 'Activité récente', date: j.created_at, texte: j.message,
+            icone: { vente: 'caisse', annulation: 'alerte', stock: 'mouvements', achat: 'achats', paiement: 'credit', prix: 'crayon', depense: 'depenses' }[j.categorie] || 'journal',
+            aller: () => { const [t, id] = String(j.reference || '').split(':'); if (t === 'ticket') GP.ouvrirTicket?.(Number(id)); else afficher('journal'); } });
+        }));
+    }
+    await Promise.allSettled(taches);
+    notifs = liste;
+    dessinerNotifications();
+  }
+
+  function dessinerNotifications() {
+    const lues = lirelues();
+    const nonLues = notifs.filter((n) => !lues.has(n.cle)).length;
+    const b = $('#nb-notifs');
+    b.textContent = nonLues > 99 ? '99+' : nonLues;
+    b.hidden = !nonLues;
+    $('#btn-notifs').setAttribute('aria-label', nonLues ? `Notifications (${nonLues} non lues)` : 'Notifications');
+    if (nonLues > dernierNbNonLues && !reduit()) { const c = $('#btn-notifs'); c.classList.remove('sonne'); void c.offsetWidth; c.classList.add('sonne'); }
+    dernierNbNonLues = nonLues;
+    const groupes = ['À surveiller', 'Activité récente'];
+    const zone = $('#liste-notifs');
+    zone.innerHTML = notifs.length ? groupes.map((g) => {
+      const items = notifs.filter((n) => n.groupe === g);
+      if (!items.length) return '';
+      return `<div class="notif-groupe">${esc(g)}</div>${items.slice(0, 60).map((n) => `
+        <button type="button" class="notif ${n.niveau} ${lues.has(n.cle) ? '' : 'non-lue'} resultat" data-cle="${esc(n.cle)}">
+          <span class="notif-icone">${icone(n.icone)}</span>
+          <span><span class="notif-texte">${esc(n.texte)}</span>${n.date ? `<span class="notif-date"> · ${esc(dateHeureFr(n.date))}</span>` : ''}</span>
+        </button>`).join('')}`;
+    }).join('') : '<p class="vide">Rien à signaler pour le moment.</p>';
+    $$('[data-cle]', zone).forEach((el) => (el.onclick = () => {
+      const n = notifs.find((x) => x.cle === el.dataset.cle);
+      const l = lirelues(); l.add(n.cle); ecrireLues(l);
+      fermerPanneaux();
+      n.aller?.();
+      dessinerNotifications();
+    }));
+  }
+
+  function fermerPanneaux() {
+    $('#panneau-notifs').hidden = true; $('#btn-notifs').setAttribute('aria-expanded', 'false');
+    $('#menu-profil').hidden = true; $('#btn-profil').setAttribute('aria-expanded', 'false');
   }
 
   /* ------------------------------------------------------------------
@@ -754,39 +1059,46 @@
     if (error) {
       let msg = error.message;
       try { const j = await error.context.json(); msg = j.error || msg; } catch { /* réponse non JSON */ }
+      if (/Rôle invalide|role/i.test(msg) && body.role === 'caissier') msg = 'Le rôle Caissier n’est pas encore activé : redéployez la fonction « admin-users » avec la nouvelle version (voir les instructions).';
       throw new Error(msg);
     }
     return data;
   }
 
+  const DESCRIPTION_ROLES = {
+    admin: 'Administrateur (tout, y compris les comptes et le tableau de bord)',
+    gestionnaire: 'Gestionnaire (caisse, stock, achats, dépenses, annulations)',
+    caissier: 'Caissier (caisse et crédits uniquement, remise ≤ 10 %)',
+    lecteur: 'Lecteur (consultation seule)',
+  };
+
   async function vueUtilisateurs() {
-    $('#titre-vue').textContent = 'Utilisateurs';
-    $('#actions-vue').innerHTML = '<button class="btn primaire" id="btn-gen">+ Créer un compte</button>';
+    $('#actions-vue').innerHTML = `<button class="btn primaire" id="btn-gen" type="button">${icone('plus')} Créer un compte</button>`;
     $('#btn-gen').onclick = creerCompte;
-    $('#vue').innerHTML = '<p class="note">Créez ici les comptes de votre équipe, avec l’identifiant et le mot de passe de votre choix. Gestionnaire : lecture et écriture. Lecteur : lecture seule.</p><br><div id="liste"><p class="vide">Chargement…</p></div>';
+    $('#vue').innerHTML = `<p class="encart info">Créez ici les comptes de votre équipe, avec l’identifiant et le mot de passe de votre choix. ${Object.values(DESCRIPTION_ROLES).map(esc).join(' · ')}.</p><br><div id="liste">${chargement(3)}</div>`;
     const { users } = await appelAdmin({ action: 'list' });
     if (vueActive !== 'utilisateurs') return;
-    $('#liste').innerHTML = `<div class="table-wrap"><table>
+    $('#liste').innerHTML = `<div class="table-wrap"><table class="cartes">
       <thead><tr><th>Identifiant</th><th>Nom</th><th>Rôle</th><th>Dernière connexion</th><th>Créé le</th><th></th></tr></thead>
       <tbody>${users.map((u) => `
         <tr>
-          <td><strong>${esc(u.identifiant)}</strong>${u.moi ? ' <span class="badge accent">vous</span>' : ''}</td>
-          <td>${esc(u.nom || '')}</td>
-          <td>${u.moi ? `<span class="badge">${ROLES[u.role]}</span>` : `<select data-role="${u.id}" aria-label="Rôle">${Object.entries(ROLES).map(([k, l]) => `<option value="${k}" ${k === u.role ? 'selected' : ''}>${l}</option>`).join('')}</select>`}</td>
-          <td>${dateHeureFr(u.last_sign_in_at)}</td>
-          <td>${dateFr(u.created_at)}</td>
-          <td class="acts">${u.moi ? '' : `<button class="btn petit" data-reset="${u.id}" data-ident="${esc(u.identifiant)}">Changer le mot de passe</button><button class="btn petit danger" data-del="${u.id}" data-ident="${esc(u.identifiant)}">Supprimer</button>`}</td>
+          <td class="principal-cellule" data-label="Identifiant"><strong>${esc(u.identifiant)}</strong>${u.moi ? ' ' + badge('vous', 'accent') : ''}</td>
+          <td data-label="Nom">${esc(u.nom || '')}</td>
+          <td data-label="Rôle">${u.moi ? badge(ROLES[u.role] || u.role) : `<select data-role="${u.id}" aria-label="Rôle de ${esc(u.identifiant)}">${Object.entries(ROLES).map(([k, l]) => `<option value="${k}" ${k === u.role ? 'selected' : ''}>${l}</option>`).join('')}</select>`}</td>
+          <td data-label="Dernière connexion">${dateHeureFr(u.last_sign_in_at)}</td>
+          <td data-label="Créé le">${dateFr(u.created_at)}</td>
+          <td class="acts" data-label="">${u.moi ? '' : `<span class="acts-groupe"><button class="btn petit" type="button" data-reset="${u.id}" data-ident="${esc(u.identifiant)}">Changer le mot de passe</button><button class="btn petit danger" type="button" data-del="${u.id}" data-ident="${esc(u.identifiant)}">Supprimer</button></span>`}</td>
         </tr>`).join('')}
       </tbody></table></div>`;
     $$('[data-role]').forEach((s) => (s.onchange = async () => {
-      try { await appelAdmin({ action: 'set_role', id: s.dataset.role, role: s.value }); toast('Rôle modifié'); }
+      try { await appelAdmin({ action: 'set_role', id: s.dataset.role, role: s.value }); toast('Rôle modifié', 'ok'); }
       catch (e) { toast(messageErreur(e), true); }
       afficher('utilisateurs');
     }));
     $$('[data-reset]').forEach((b) => (b.onclick = () => changerMotDePasse(b.dataset.reset, b.dataset.ident)));
     $$('[data-del]').forEach((b) => (b.onclick = async () => {
       if (!confirm(`Supprimer le compte « ${b.dataset.ident} » ? La personne perdra immédiatement l'accès.`)) return;
-      try { await appelAdmin({ action: 'delete', id: b.dataset.del }); toast('Compte supprimé'); }
+      try { await appelAdmin({ action: 'delete', id: b.dataset.del }); toast('Compte supprimé', 'ok'); }
       catch (e) { toast(messageErreur(e), true); }
       afficher('utilisateurs');
     }));
@@ -835,9 +1147,7 @@
         <p class="note large">Identifiant : 3 à 32 caractères, lettres, chiffres, point, tiret ou tiret bas, sans espace ni accent.</p>
         ${CHAMP_MDP}
         <div class="large"><label for="u_role">Rôle *</label><select id="u_role" name="role">
-          <option value="gestionnaire">Gestionnaire (lecture et écriture)</option>
-          <option value="lecteur">Lecteur (lecture seule)</option>
-          <option value="admin">Administrateur (tout, y compris les comptes)</option>
+          ${['caissier', 'gestionnaire', 'lecteur', 'admin'].map((r) => `<option value="${r}">${esc(DESCRIPTION_ROLES[r])}</option>`).join('')}
         </select></div>`,
       apres: brancherChampMdp,
       onOk: async (form) => {
@@ -867,10 +1177,7 @@
   }
 
   /* ------------------------------------------------------------------
-   * Démarrage
-   * ------------------------------------------------------------------ */
-  /* ------------------------------------------------------------------
-   * Annonce d'ouverture (image de la cave pendant quelques secondes)
+   * Annonce d'ouverture (image ou motion de la cave pendant quelques secondes)
    * ------------------------------------------------------------------ */
   function afficherPub() {
     const pub = CFG.pub;
@@ -940,6 +1247,9 @@
     }
   }
 
+  /* ------------------------------------------------------------------
+   * Démarrage
+   * ------------------------------------------------------------------ */
   function init() {
     afficherPub();
     if (CFG.nomEntreprise) {
@@ -959,15 +1269,52 @@
       ev.preventDefault();
       const f = ev.target;
       const btn = $('button[type=submit]', f);
-      btn.disabled = true;
+      btn.disabled = true; btn.classList.add('occupe');
       $('#erreur-connexion').textContent = '';
       const { error } = await sb.auth.signInWithPassword({ email: versEmail(f.identifiant.value), password: f.mot_de_passe.value });
-      btn.disabled = false;
+      btn.disabled = false; btn.classList.remove('occupe');
       if (error) { $('#erreur-connexion').textContent = messageErreur(error); return; }
       f.mot_de_passe.value = '';
     };
-    $('#btn-deconnexion').onclick = () => sb.auth.signOut();
-    $('#btn-menu').onclick = () => $('.barre').classList.toggle('ouverte');
+    $('#btn-deconnexion').onclick = () => { fermerPanneaux(); sb.auth.signOut(); };
+    $('#btn-menu').onclick = ouvrirMenu;
+    $('#btn-fermer-menu').onclick = fermerMenu;
+    $('#voile-menu').onclick = fermerMenu;
+    $('#barre').addEventListener('keydown', (e) => { if (e.key === 'Escape') { fermerMenu(); $('#btn-menu').focus(); } });
+
+    // recherche globale
+    const champ = $('#recherche-globale');
+    champ.addEventListener('input', attendre(() => rechercherPartout(champ.value), 220));
+    champ.addEventListener('keydown', (e) => {
+      const items = $$('#resultats-globaux .resultat');
+      const i = items.findIndex((b) => b.classList.contains('actif'));
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const j = e.key === 'ArrowDown' ? Math.min(items.length - 1, i + 1) : Math.max(0, i - 1);
+        items.forEach((b, k) => b.classList.toggle('actif', k === j));
+      } else if (e.key === 'Enter' && items.length) { e.preventDefault(); choisirResultat(Math.max(0, i)); }
+      else if (e.key === 'Escape') { fermerRecherche(); }
+    });
+    // panneaux du haut
+    $('#btn-notifs').onclick = (e) => {
+      e.stopPropagation();
+      const ouvrir = $('#panneau-notifs').hidden;
+      fermerPanneaux();
+      if (ouvrir) { $('#panneau-notifs').hidden = false; $('#btn-notifs').setAttribute('aria-expanded', 'true'); chargerNotifications(); }
+    };
+    $('#btn-tout-lu').onclick = () => { const l = lirelues(); notifs.forEach((n) => l.add(n.cle)); ecrireLues(l); dessinerNotifications(); };
+    $('#btn-profil').onclick = (e) => {
+      e.stopPropagation();
+      const ouvrir = $('#menu-profil').hidden;
+      fermerPanneaux();
+      if (ouvrir) { $('#menu-profil').hidden = false; $('#btn-profil').setAttribute('aria-expanded', 'true'); $('#btn-deconnexion').focus(); }
+    };
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.panneau-notifs, .menu-profil')) fermerPanneaux();
+      if (!e.target.closest('.recherche-globale')) fermerRecherche();
+    });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#dialogue').open) fermerPanneaux(); });
+    addEventListener('hashchange', () => { const v = decodeURIComponent(location.hash.slice(1)); if (moi && v && v !== vueActive) afficher(v); });
 
     sb.auth.onAuthStateChange((evenement, session) => {
       if (evenement === 'SIGNED_OUT') { montrerConnexion(); return; }
@@ -977,6 +1324,17 @@
       }
     });
   }
+
+  // Boîte à outils partagée avec les modules (caisse, stock, statistiques)
+  Object.assign(GP, {
+    $, $$, esc, nf, nf2, fcfa, dateFr, dateHeureFr, aujourdhui, isoLocal, normaliser, icone, attendre, reduit, badge, lienWhatsApp,
+    toast, messageErreur, ouvrirDialogue, chargement, imprimer, telechargerCSV, afficher, chargerNotifications, equipe,
+    peutEcrire, peutVendre, estAdmin, estCaissier, ROLES, COULEURS_STATUT, CATEGORIES_PRODUITS, ENTITES,
+  });
+  // accesseurs (Object.assign copierait leur valeur du moment, pas l'accesseur)
+  Object.defineProperties(GP, {
+    sb: { get: () => sb }, moi: { get: () => moi }, vue: { get: () => vueActive }, cfg: { get: () => CFG },
+  });
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
